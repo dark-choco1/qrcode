@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>처방전 QR 선명하게</title>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 16px; text-align: center; }
+  .btn { display: block; padding: 18px; font-size: 20px; margin: 8px 0;
+         border-radius: 12px; background: #2b6cb0; color: #fff; text-decoration: none; }
+  #out { width: 100%; max-width: 500px; image-rendering: pixelated; background: #fff; }
+  #result { font-size: 18px; font-weight: bold; }
+  input[type=range] { width: 100%; }
+</style>
+</head>
+<body>
+<h3>처방전 QR 선명하게</h3>
+<p style="font-size:13px;color:#666">사진은 이 폰 안에서만 처리되며 어디로도 전송되지 않습니다.</p>
+
+<label class="btn">📷 사진 찍기
+  <input type="file" id="cam" accept="image/*" capture="environment" hidden></label>
+<label class="btn" style="background:#4a5568">🖼️ 앨범에서 선택
+  <input type="file" id="album" accept="image/*" hidden></label>
+
+<p id="result"></p>
+<canvas id="out"></canvas>
+<p>보정 강도 (인식 안 되면 조절) <input type="range" id="c" min="0" max="40" value="10"></p>
+<a id="dl" class="btn" download="qr_clean.png" style="background:#2f855a">💾 이미지 저장</a>
+
+<script>
+const out = document.getElementById('out'), ctx = out.getContext('2d');
+const MAX = 1600, PAD = 40;
+let gray = null, W = 0, H = 0;
+
+// 1) 사진 불러오기 + 크기 축소 + 흑백 변환
+function load(file) {
+  if (!file) return;
+  const img = new Image();
+  img.onload = () => {
+    const s = Math.min(1, MAX / Math.max(img.width, img.height));
+    W = Math.round(img.width * s); H = Math.round(img.height * s);
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const x = c.getContext('2d'); x.drawImage(img, 0, 0, W, H);
+    const d = x.getImageData(0, 0, W, H).data;
+    gray = new Uint8Array(W * H);
+    for (let i = 0; i < W * H; i++)
+      gray[i] = 0.299 * d[i*4] + 0.587 * d[i*4+1] + 0.114 * d[i*4+2];
+    URL.revokeObjectURL(img.src);
+    run();
+  };
+  img.src = URL.createObjectURL(file);
+}
+document.getElementById('cam').onchange   = e => load(e.target.files[0]);
+document.getElementById('album').onchange = e => load(e.target.files[0]);
+document.getElementById('c').oninput      = () => gray && run();
+
+// 2) 적응형 이진화: 주변 평균보다 C만큼 어두우면 검정 (그림자에 강함)
+function adaptive(r, C) {
+  const iw = W + 1, ii = new Float64Array(iw * (H + 1));
+  for (let y = 0; y < H; y++) {
+    let row = 0;
+    for (let x = 0; x < W; x++) {
+      row += gray[y*W + x];
+      ii[(y+1)*iw + x+1] = ii[y*iw + x+1] + row;
+    }
+  }
+  const b = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const y0 = Math.max(0, y - r), y1 = Math.min(H, y + r + 1);
+    for (let x = 0; x < W; x++) {
+      const x0 = Math.max(0, x - r), x1 = Math.min(W, x + r + 1);
+      const sum = ii[y1*iw+x1] - ii[y0*iw+x1] - ii[y1*iw+x0] + ii[y0*iw+x0];
+      b[y*W + x] = gray[y*W + x] < sum / ((x1-x0)*(y1-y0)) - C ? 0 : 255;
+    }
+  }
+  return b;
+}
+
+// 3) 전체 기준 이진화(Otsu) - 조명이 고를 때 유리
+function otsuBin() {
+  const hist = new Array(256).fill(0);
+  gray.forEach(v => hist[v]++);
+  let sum = 0; hist.forEach((h, i) => sum += i * h);
+  let sumB = 0, wB = 0, best = 0, th = 128;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t]; if (!wB) continue;
+    const wF = gray.length - wB; if (!wF) break;
+    sumB += t * hist[t];
+    const v = wB * wF * (sumB/wB - (sum-sumB)/wF) ** 2;
+    if (v > best) { best = v; th = t; }
+  }
+  return gray.map(v => v < th ? 0 : 255);
+}
+
+// 흰 여백을 붙여 이미지 데이터로 만들기
+function toImageData(b) {
+  const w = W + PAD*2, h = H + PAD*2, o = new ImageData(w, h);
+  o.data.fill(255);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const k = ((y+PAD)*w + x+PAD) * 4;
+    o.data[k] = o.data[k+1] = o.data[k+2] = b[y*W + x];
+  }
+  return o;
+}
+
+// 4) 여러 방법을 시도해서 인식되는 것 선택
+function run() {
+  const C = +document.getElementById('c').value, M = Math.max(W, H);
+  const tries = [() => adaptive(Math.round(M/8), C),
+                 () => adaptive(Math.round(M/20), C),
+                 () => otsuBin()];
+  let img = null, code = null;
+  for (const t of tries) {
+    img = toImageData(t());
+    code = jsQR(img.data, img.width, img.height);
+    if (code) break;
+  }
+  show(img, code);
+}
+
+// 5) 인식되면 QR 부분만 잘라 크게 표시 (픽셀은 늘리기만 하고 새로 만들지 않음)
+function show(o, code) {
+  const tmp = document.createElement('canvas');
+  tmp.width = o.width; tmp.height = o.height;
+  tmp.getContext('2d').putImageData(o, 0, 0);
+  let sx = 0, sy = 0, sw = o.width, sh = o.height;
+  if (code) {
+    const L = code.location;
+    const xs = [L.topLeftCorner.x, L.topRightCorner.x, L.bottomLeftCorner.x, L.bottomRightCorner.x];
+    const ys = [L.topLeftCorner.y, L.topRightCorner.y, L.bottomLeftCorner.y, L.bottomRightCorner.y];
+    const m = (Math.max(...xs) - Math.min(...xs)) * 0.2;   // 주변 흰 여백
+    sx = Math.max(0, Math.min(...xs) - m); sy = Math.max(0, Math.min(...ys) - m);
+    sw = Math.min(o.width,  Math.max(...xs) + m) - sx;
+    sh = Math.min(o.height, Math.max(...ys) + m) - sy;
+  }
+  const scale = 800 / Math.max(sw, sh);
+  out.width = Math.round(sw * scale); out.height = Math.round(sh * scale);
+  ctx.imageSmoothingEnabled = false;
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, out.width, out.height);
+  ctx.drawImage(tmp, sx, sy, sw, sh, 0, 0, out.width, out.height);
+  document.getElementById('result').textContent = code
+    ? '✅ 인식 성공 — 이 화면을 스캔하세요'
+    : '❌ 인식 안 됨 — 보정 강도를 조절하거나 다시 찍어 보세요';
+  document.getElementById('dl').href = out.toDataURL();
+}
+</script>
+</body>
+</html>
